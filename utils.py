@@ -1,27 +1,34 @@
 from collections import defaultdict
 import json
 import os
+from pathlib import Path
+import random
+import time
+from dotenv import load_dotenv
 from google import genai
 from google.genai import types
+from google.genai.errors import ServerError, ClientError
 
-try:
-    from dotenv import load_dotenv
-    load_dotenv()
-except ImportError:
-    pass
+# .env file load panrom
+load_dotenv()
+load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env", override=False)
 
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 if not GEMINI_API_KEY:
-    raise ValueError(
-        "GEMINI_API_KEY set pannala! Main script-la `os.environ['GEMINI_API_KEY'] = 'YOUR_KEY'` "
-        "podunga illana `.env` file-la GEMINI_API_KEY add pannunga."
-    )
+    raise ValueError("GEMINI_API_KEY kidaikkavillai. .env file-ah check pannunga.")
+
+DEFAULT_MODEL = "gemini-3.6-flash"
+FALLBACK_MODELS = [
+    "gemini-3.6-flash",
+    "gemini-3.8-flash",
+]
 
 client = genai.Client(api_key=GEMINI_API_KEY)
-MODEL_ID = "gemini-3.6-flash"
 
-products_file = "products.json"
-categories_file = "categories.json"
+BASE_DIR = Path(__file__).resolve().parent
+products_file = str(BASE_DIR / "products.json") if (BASE_DIR / "products.json").exists() else "products.json"
+categories_file = str(BASE_DIR / "categories.json") if (BASE_DIR / "categories.json").exists() else "categories.json"
+
 delimiter = "####"
 
 step_2_system_message_content = f"""
@@ -126,42 +133,114 @@ step_6_system_message_content = """
 step_6_system_message = {"role": "system", "content": step_6_system_message_content}
 
 
-def get_completion_from_messages(messages, model=MODEL_ID, max_tokens=500):
-    system_instruction = None
+def _convert_messages_to_gemini(messages):
+    """
+    OpenAI-style messages list-ah Gemini system_instruction matrum contents-ah maathum.
+    """
+    system_parts = []
     contents = []
 
     for msg in messages:
-        role = msg.get("role")
+        role = msg.get("role", "user")
         content = msg.get("content", "")
+
         if role == "system":
-            system_instruction = (
-                f"{system_instruction}\n{content}".strip()
-                if system_instruction
-                else content
-            )
+            system_parts.append(content)
         elif role == "assistant":
             contents.append(
                 types.Content(
-                    role="model", parts=[types.Part.from_text(text=content)]
+                    role="model",
+                    parts=[types.Part.from_text(text=content)],
                 )
             )
         else:
             contents.append(
                 types.Content(
-                    role="user", parts=[types.Part.from_text(text=content)]
+                    role="user",
+                    parts=[types.Part.from_text(text=content)],
                 )
             )
 
+    system_instruction = "\n\n".join(system_parts) if system_parts else None
+    return system_instruction, contents
+
+
+def get_completion_from_messages(
+    messages,
+    model=DEFAULT_MODEL,
+    temperature=0,
+    max_tokens=1500,
+    max_retries=5,
+    base_delay=1.5,
+    use_fallback=True,
+):
+    """
+    503 UNAVAILABLE / 429 / temporary errors vandha automatic retry + fallback model use pannum.
+    """
+    system_instruction, contents = _convert_messages_to_gemini(messages)
+
     config = types.GenerateContentConfig(
         system_instruction=system_instruction,
+        temperature=temperature,
         max_output_tokens=max_tokens,
     )
-    response = client.models.generate_content(
-        model=model,
-        contents=contents,
-        config=config,
-    )
-    return response.text or ""
+
+    models_to_try = [model]
+    if use_fallback:
+        for fb in FALLBACK_MODELS:
+            if fb not in models_to_try:
+                models_to_try.append(fb)
+
+    last_error = None
+
+    for current_model in models_to_try:
+        for attempt in range(1, max_retries + 1):
+            try:
+                response = client.models.generate_content(
+                    model=current_model,
+                    contents=contents,
+                    config=config,
+                )
+                if response and response.text:
+                    return response.text
+                raise RuntimeError(f"Empty response received from model '{current_model}'.")
+
+            except ServerError as e:
+                # 503 UNAVAILABLE, 500, 502, 504
+                last_error = e
+                sleep_time = (base_delay * (2 ** (attempt - 1))) + random.uniform(0.2, 0.8)
+                print(
+                    f"[Retry {attempt}/{max_retries}] ServerError ({getattr(e, 'code', '503')}) on '{current_model}'. "
+                    f"Waiting {sleep_time:.2f}s..."
+                )
+                time.sleep(sleep_time)
+
+            except ClientError as e:
+                last_error = e
+                code = getattr(e, "code", None)
+                if code == 429:
+                    sleep_time = (base_delay * (2 ** (attempt - 1))) + random.uniform(0.5, 1.2)
+                    print(
+                        f"[Retry {attempt}/{max_retries}] Rate limit (429) on '{current_model}'. "
+                        f"Waiting {sleep_time:.2f}s..."
+                    )
+                    time.sleep(sleep_time)
+                else:
+                    # 400 / 401 / 403 / 404 maari client errors-ku retry panna vendam
+                    raise
+
+            except Exception as e:
+                last_error = e
+                sleep_time = (base_delay * (2 ** (attempt - 1))) + random.uniform(0.2, 0.6)
+                print(
+                    f"[Retry {attempt}/{max_retries}] Temporary error on '{current_model}': {e}. "
+                    f"Waiting {sleep_time:.2f}s..."
+                )
+                time.sleep(sleep_time)
+
+        print(f"Model '{current_model}' retries mudinjidhu. Next model try panrom...")
+
+    raise RuntimeError(f"All retry attempts failed across models {models_to_try}. Last error: {last_error}")
 
 
 def create_categories():
@@ -190,583 +269,26 @@ def create_categories():
             "Speak to a human",
         ],
     }
-    with open(categories_file, "w") as file:
+
+    with open(categories_file, "w", encoding="utf-8") as file:
         json.dump(categories_dict, file, indent=4)
+
     return categories_dict
 
 
 def get_categories():
-    with open(categories_file, "r") as file:
+    with open(categories_file, "r", encoding="utf-8") as file:
+        return json.load(file)
+
+
+def get_products():
+    with open(products_file, "r", encoding="utf-8") as file:
         return json.load(file)
 
 
 def get_product_list():
-    return list(get_products().keys())
-
-
-def get_products():
-    with open(products_file, "r") as file:
-        return json.load(file)
-
-
-def get_products_and_categorys():
     products = get_products()
-    products_by_category = defaultdict(list)
-    for product_name, product_info in products.items():
-        category = product_info.get("category")
-        if category:
-            products_by_category[category].append(product_name)
-    return dict(products_by_category)
-
-
-def find_category_and_product(user_input, products_and_category):
-    system_message = f"""
-    You will be provided with customer service queries. \
-    The customer service query will be delimited with {delimiter} characters.
-    Output a python list of JSON objects, where each object has the following format:
-        "category": <one of Computers and Laptops, Smartphones and Accessories, Televisions and Home Theater Systems, \
-    Gaming Consoles and Accessories, Audio Equipment, Cameras and Camcorders>,
-    OR
-        "products": <a list of products that must be found in the allowed products below>
-
-    Where the categories and products must be found in the customer service query.
-    If a product is mentioned, it must be associated with the correct category in the allowed products list below.
-    If no products or categories are found, output an empty list.
-
-    The allowed products are provided in JSON format.
-    The keys of each item represent the category.
-    The values of each item are a list of products that are within that category.
-    Allowed products: {products_and_category}
-    """
-    messages = [
-        {"role": "system", "content": system_message},
-        {"role": "user", "content": f"{delimiter}{user_input}{delimiter}"},
-    ]
-    return get_completion_from_messages(messages)
-
-
-def find_category_and_product_onlys(user_input, products_and_category):
-    system_message = f"""
-    You will be provided with customer service queries. \
-    The customer service query will be delimited with {delimiter} characters.
-    Output a python list of objects, where each object has the following format:
-    "category": <one of Computers and Laptops, Smartphones and Accessories, Televisions and Home Theater Systems, \
-    Gaming Consoles and Accessories, Audio Equipment, Cameras and Camcorders>,
-    OR
-    "products": <a list of products that must be found in the allowed products below>
-
-    Where the categories and products must be found in the customer service query.
-    If a product is mentioned, it must be associated with the correct category in the allowed products list below.
-    If no products or categories are found, output an empty list. Return in json format
-
-    Allowed products: 
-    Computers and Laptops category:
-    TechPro Ultrabook,
-    BlueWave Gaming Laptop,
-    PowerLite Convertible,
-    TechPro Desktop,
-    BlueWave Chromebook
-
-    Smartphones and Accessories category:
-    SmartX ProPhone,
-    MobiTech PowerCase,
-    SmartX MiniPhone,
-    MobiTech Wireless Charger,
-    SmartX EarBuds
-
-    Televisions and Home Theater Systems category:
-    CineView 4K TV,
-    SoundMax Home Theater,
-    CineView 8K TV,
-    SoundMax Soundbar,
-    CineView OLED TV
-
-    Gaming Consoles and Accessories category:
-    GameSphere X,
-    ProGamer Controller,
-    GameSphere Y,
-    ProGamer Racing Wheel,
-    GameSphere VR Headset
-
-    Audio Equipment category:
-    AudioPhonic Noise-Canceling Headphones,
-    WaveSound Bluetooth Speaker,
-    AudioPhonic True Wireless Earbuds,
-    WaveSound Soundbar,
-    AudioPhonic Turntable
-
-    Cameras and Camcorders category:
-    FotoSnap DSLR Camera,
-    ActionCam 4K,
-    FotoSnap Mirrorless Camera,
-    ZoomMaster Camcorder,
-    FotoSnap Instant Camera
-    
-    Only output the list of objects, nothing else.
-    """
-    messages = [
-        {"role": "system", "content": system_message},
-        {"role": "user", "content": f"{delimiter}{user_input}{delimiter}"},
-    ]
-    return get_completion_from_messages(messages)
-
-
-def get_products_from_query(user_msg):
-    products_and_category = get_products_and_category()
-    system_message = f"""
-    You will be provided with customer service queries. \
-    The customer service query will be delimited with {delimiter} characters.
-    Output a python list of JSON objects, where each object has the following format:
-        "category": <one of Computers and Laptops, Smartphones and Accessories, Televisions and Home Theater Systems, \
-    Gaming Consoles and Accessories, Audio Equipment, Cameras and Camcorders>,
-    OR
-        "products": <a list of products that must be found in the allowed products below>
-
-    Where the categories and products must be found in the customer service query.
-    If a product is mentioned, it must be associated with the correct category in the allowed products list below.
-    If no products or categories are found, output an empty list.
-
-    The allowed products are provided in JSON format.
-    The keys of each item represent the category.
-    The values of each item are a list of products that are within that category.
-    Allowed products: {products_and_category}
-    """
-    messages = [
-        {"role": "system", "content": system_message},
-        {"role": "user", "content": f"{delimiter}{user_msg}{delimiter}"},
-    ]
-    return get_completion_from_messages(messages)
-
-
-def get_product_by_name(name):
-    return get_products().get(name, None)
-
-
-def get_products_by_category(category):
-    return [
-        product
-        for product in get_products().values()
-        if product.get("category") == category
-    ]
-
-
-def get_mentioned_product_info(data_list):
-    product_info_l = []
-    if not data_list:
-        return product_info_l
-
-    for data in data_list:
-        try:
-            if "products" in data:
-                for product_name in data["products"]:
-                    product = get_product_by_name(product_name)
-                    if product:
-                        product_info_l.append(product)
-                    else:
-                        print(f"Error: Product '{product_name}' not found")
-            elif "category" in data:
-                product_info_l.extend(get_products_by_category(data["category"]))
-            else:
-                print("Error: Invalid object format")
-        except Exception as e:
-            print(f"Error: {e}")
-
-    return product_info_l
-
-
-def read_string_to_lists(input_string):
-    if not input_string:
-        return None
-    try:
-        cleaned = input_string.strip()
-        if cleaned.startswith("```"):
-            cleaned = cleaned.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
-        cleaned = cleaned.replace("'", '"')
-        return json.loads(cleaned)
-    except json.JSONDecodeError:
-        print("Error: Invalid JSON string")
-        return None
-
-
-def generate_output_string(data_list):
-    output_string = ""
-    if not data_list:
-        return output_string
-
-    for data in data_list:
-        try:
-            if "products" in data:
-                for product_name in data["products"]:
-                    product = get_product_by_name(product_name)
-                    if product:
-                        output_string += json.dumps(product, indent=4) + "\n"
-                    else:
-                        print(f"Error: Product '{product_name}' not found")
-            elif "category" in data:
-                for product in get_products_by_category(data["category"]):
-                    output_string += json.dumps(product, indent=4) + "\n"
-            else:
-                print("Error: Invalid object format")
-        except Exception as e:
-            print(f"Error: {e}")
-
-    return output_string
-
-
-def answer_user_msg(user_msg, product_info):
-    system_message = """
-    You are a customer service assistant for a large electronic store. \
-    Respond in a friendly and helpful tone, with concise answers. \
-    Make sure to ask the user relevant follow-up questions.
-    """
-    messages = [
-        {"role": "system", "content": system_message},
-        {"role": "user", "content": f"{delimiter}{user_msg}{delimiter}"},
-        {
-            "role": "assistant",
-            "content": f"Relevant product information:\n{product_info}",
-        },
-    ]
-    return get_completion_from_messages(messages)
-
-
-def create_products():
-    products = {
-        "TechPro Ultrabook": {
-            "name": "TechPro Ultrabook",
-            "category": "Computers and Laptops",
-            "brand": "TechPro",
-            "model_number": "TP-UB100",
-            "warranty": "1 year",
-            "rating": 4.5,
-            "features": ["13.3-inch display", "8GB RAM", "256GB SSD", "Intel Core i5 processor"],
-            "description": "A sleek and lightweight ultrabook for everyday use.",
-            "price": 799.99,
-        },
-        "BlueWave Gaming Laptop": {
-            "name": "BlueWave Gaming Laptop",
-            "category": "Computers and Laptops",
-            "brand": "BlueWave",
-            "model_number": "BW-GL200",
-            "warranty": "2 years",
-            "rating": 4.7,
-            "features": ["15.6-inch display", "16GB RAM", "512GB SSD", "NVIDIA GeForce RTX 3060"],
-            "description": "A high-performance gaming laptop for an immersive experience.",
-            "price": 1199.99,
-        },
-        "PowerLite Convertible": {
-            "name": "PowerLite Convertible",
-            "category": "Computers and Laptops",
-            "brand": "PowerLite",
-            "model_number": "PL-CV300",
-            "warranty": "1 year",
-            "rating": 4.3,
-            "features": ["14-inch touchscreen", "8GB RAM", "256GB SSD", "360-degree hinge"],
-            "description": "A versatile convertible laptop with a responsive touchscreen.",
-            "price": 699.99,
-        },
-        "TechPro Desktop": {
-            "name": "TechPro Desktop",
-            "category": "Computers and Laptops",
-            "brand": "TechPro",
-            "model_number": "TP-DT500",
-            "warranty": "1 year",
-            "rating": 4.4,
-            "features": ["Intel Core i7 processor", "16GB RAM", "1TB HDD", "NVIDIA GeForce GTX 1660"],
-            "description": "A powerful desktop computer for work and play.",
-            "price": 999.99,
-        },
-        "BlueWave Chromebook": {
-            "name": "BlueWave Chromebook",
-            "category": "Computers and Laptops",
-            "brand": "BlueWave",
-            "model_number": "BW-CB100",
-            "warranty": "1 year",
-            "rating": 4.1,
-            "features": ["11.6-inch display", "4GB RAM", "32GB eMMC", "Chrome OS"],
-            "description": "A compact and affordable Chromebook for everyday tasks.",
-            "price": 249.99,
-        },
-        "SmartX ProPhone": {
-            "name": "SmartX ProPhone",
-            "category": "Smartphones and Accessories",
-            "brand": "SmartX",
-            "model_number": "SX-PP10",
-            "warranty": "1 year",
-            "rating": 4.6,
-            "features": ["6.1-inch display", "128GB storage", "12MP dual camera", "5G"],
-            "description": "A powerful smartphone with advanced camera features.",
-            "price": 899.99,
-        },
-        "MobiTech PowerCase": {
-            "name": "MobiTech PowerCase",
-            "category": "Smartphones and Accessories",
-            "brand": "MobiTech",
-            "model_number": "MT-PC20",
-            "warranty": "1 year",
-            "rating": 4.3,
-            "features": ["5000mAh battery", "Wireless charging", "Compatible with SmartX ProPhone"],
-            "description": "A protective case with built-in battery for extended usage.",
-            "price": 59.99,
-        },
-        "SmartX MiniPhone": {
-            "name": "SmartX MiniPhone",
-            "category": "Smartphones and Accessories",
-            "brand": "SmartX",
-            "model_number": "SX-MP5",
-            "warranty": "1 year",
-            "rating": 4.2,
-            "features": ["4.7-inch display", "64GB storage", "8MP camera", "4G"],
-            "description": "A compact and affordable smartphone for basic tasks.",
-            "price": 399.99,
-        },
-        "MobiTech Wireless Charger": {
-            "name": "MobiTech Wireless Charger",
-            "category": "Smartphones and Accessories",
-            "brand": "MobiTech",
-            "model_number": "MT-WC10",
-            "warranty": "1 year",
-            "rating": 4.5,
-            "features": ["10W fast charging", "Qi-compatible", "LED indicator", "Compact design"],
-            "description": "A convenient wireless charger for a clutter-free workspace.",
-            "price": 29.99,
-        },
-        "SmartX EarBuds": {
-            "name": "SmartX EarBuds",
-            "category": "Smartphones and Accessories",
-            "brand": "SmartX",
-            "model_number": "SX-EB20",
-            "warranty": "1 year",
-            "rating": 4.4,
-            "features": ["True wireless", "Bluetooth 5.0", "Touch controls", "24-hour battery life"],
-            "description": "Experience true wireless freedom with these comfortable earbuds.",
-            "price": 99.99,
-        },
-        "CineView 4K TV": {
-            "name": "CineView 4K TV",
-            "category": "Televisions and Home Theater Systems",
-            "brand": "CineView",
-            "model_number": "CV-4K55",
-            "warranty": "2 years",
-            "rating": 4.8,
-            "features": ["55-inch display", "4K resolution", "HDR", "Smart TV"],
-            "description": "A stunning 4K TV with vibrant colors and smart features.",
-            "price": 599.99,
-        },
-        "SoundMax Home Theater": {
-            "name": "SoundMax Home Theater",
-            "category": "Televisions and Home Theater Systems",
-            "brand": "SoundMax",
-            "model_number": "SM-HT100",
-            "warranty": "1 year",
-            "rating": 4.4,
-            "features": ["5.1 channel", "1000W output", "Wireless subwoofer", "Bluetooth"],
-            "description": "A powerful home theater system for an immersive audio experience.",
-            "price": 399.99,
-        },
-        "CineView 8K TV": {
-            "name": "CineView 8K TV",
-            "category": "Televisions and Home Theater Systems",
-            "brand": "CineView",
-            "model_number": "CV-8K65",
-            "warranty": "2 years",
-            "rating": 4.9,
-            "features": ["65-inch display", "8K resolution", "HDR", "Smart TV"],
-            "description": "Experience the future of television with this stunning 8K TV.",
-            "price": 2999.99,
-        },
-        "SoundMax Soundbar": {
-            "name": "SoundMax Soundbar",
-            "category": "Televisions and Home Theater Systems",
-            "brand": "SoundMax",
-            "model_number": "SM-SB50",
-            "warranty": "1 year",
-            "rating": 4.3,
-            "features": ["2.1 channel", "300W output", "Wireless subwoofer", "Bluetooth"],
-            "description": "Upgrade your TV's audio with this sleek and powerful soundbar.",
-            "price": 199.99,
-        },
-        "CineView OLED TV": {
-            "name": "CineView OLED TV",
-            "category": "Televisions and Home Theater Systems",
-            "brand": "CineView",
-            "model_number": "CV-OLED55",
-            "warranty": "2 years",
-            "rating": 4.7,
-            "features": ["55-inch display", "4K resolution", "HDR", "Smart TV"],
-            "description": "Experience true blacks and vibrant colors with this OLED TV.",
-            "price": 1499.99,
-        },
-        "GameSphere X": {
-            "name": "GameSphere X",
-            "category": "Gaming Consoles and Accessories",
-            "brand": "GameSphere",
-            "model_number": "GS-X",
-            "warranty": "1 year",
-            "rating": 4.9,
-            "features": ["4K gaming", "1TB storage", "Backward compatibility", "Online multiplayer"],
-            "description": "A next-generation gaming console for the ultimate gaming experience.",
-            "price": 499.99,
-        },
-        "ProGamer Controller": {
-            "name": "ProGamer Controller",
-            "category": "Gaming Consoles and Accessories",
-            "brand": "ProGamer",
-            "model_number": "PG-C100",
-            "warranty": "1 year",
-            "rating": 4.2,
-            "features": ["Ergonomic design", "Customizable buttons", "Wireless", "Rechargeable battery"],
-            "description": "A high-quality gaming controller for precision and comfort.",
-            "price": 59.99,
-        },
-        "GameSphere Y": {
-            "name": "GameSphere Y",
-            "category": "Gaming Consoles and Accessories",
-            "brand": "GameSphere",
-            "model_number": "GS-Y",
-            "warranty": "1 year",
-            "rating": 4.8,
-            "features": ["4K gaming", "500GB storage", "Backward compatibility", "Online multiplayer"],
-            "description": "A compact gaming console with powerful performance.",
-            "price": 399.99,
-        },
-        "ProGamer Racing Wheel": {
-            "name": "ProGamer Racing Wheel",
-            "category": "Gaming Consoles and Accessories",
-            "brand": "ProGamer",
-            "model_number": "PG-RW200",
-            "warranty": "1 year",
-            "rating": 4.5,
-            "features": ["Force feedback", "Adjustable pedals", "Paddle shifters", "Compatible with GameSphere X"],
-            "description": "Enhance your racing games with this realistic racing wheel.",
-            "price": 249.99,
-        },
-        "GameSphere VR Headset": {
-            "name": "GameSphere VR Headset",
-            "category": "Gaming Consoles and Accessories",
-            "brand": "GameSphere",
-            "model_number": "GS-VR",
-            "warranty": "1 year",
-            "rating": 4.6,
-            "features": ["Immersive VR experience", "Built-in headphones", "Adjustable headband", "Compatible with GameSphere X"],
-            "description": "Step into the world of virtual reality with this comfortable VR headset.",
-            "price": 299.99,
-        },
-        "AudioPhonic Noise-Canceling Headphones": {
-            "name": "AudioPhonic Noise-Canceling Headphones",
-            "category": "Audio Equipment",
-            "brand": "AudioPhonic",
-            "model_number": "AP-NC100",
-            "warranty": "1 year",
-            "rating": 4.6,
-            "features": ["Active noise-canceling", "Bluetooth", "20-hour battery life", "Comfortable fit"],
-            "description": "Experience immersive sound with these noise-canceling headphones.",
-            "price": 199.99,
-        },
-        "WaveSound Bluetooth Speaker": {
-            "name": "WaveSound Bluetooth Speaker",
-            "category": "Audio Equipment",
-            "brand": "WaveSound",
-            "model_number": "WS-BS50",
-            "warranty": "1 year",
-            "rating": 4.5,
-            "features": ["Portable", "10-hour battery life", "Water-resistant", "Built-in microphone"],
-            "description": "A compact and versatile Bluetooth speaker for music on the go.",
-            "price": 49.99,
-        },
-        "AudioPhonic True Wireless Earbuds": {
-            "name": "AudioPhonic True Wireless Earbuds",
-            "category": "Audio Equipment",
-            "brand": "AudioPhonic",
-            "model_number": "AP-TW20",
-            "warranty": "1 year",
-            "rating": 4.4,
-            "features": ["True wireless", "Bluetooth 5.0", "Touch controls", "18-hour battery life"],
-            "description": "Enjoy music without wires with these comfortable true wireless earbuds.",
-            "price": 79.99,
-        },
-        "WaveSound Soundbar": {
-            "name": "WaveSound Soundbar",
-            "category": "Audio Equipment",
-            "brand": "WaveSound",
-            "model_number": "WS-SB40",
-            "warranty": "1 year",
-            "rating": 4.3,
-            "features": ["2.0 channel", "80W output", "Bluetooth", "Wall-mountable"],
-            "description": "Upgrade your TV's audio with this slim and powerful soundbar.",
-            "price": 99.99,
-        },
-        "AudioPhonic Turntable": {
-            "name": "AudioPhonic Turntable",
-            "category": "Audio Equipment",
-            "brand": "AudioPhonic",
-            "model_number": "AP-TT10",
-            "warranty": "1 year",
-            "rating": 4.2,
-            "features": ["3-speed", "Built-in speakers", "Bluetooth", "USB recording"],
-            "description": "Rediscover your vinyl collection with this modern turntable.",
-            "price": 149.99,
-        },
-        "FotoSnap DSLR Camera": {
-            "name": "FotoSnap DSLR Camera",
-            "category": "Cameras and Camcorders",
-            "brand": "FotoSnap",
-            "model_number": "FS-DSLR200",
-            "warranty": "1 year",
-            "rating": 4.7,
-            "features": ["24.2MP sensor", "1080p video", "3-inch LCD", "Interchangeable lenses"],
-            "description": "Capture stunning photos and videos with this versatile DSLR camera.",
-            "price": 599.99,
-        },
-        "ActionCam 4K": {
-            "name": "ActionCam 4K",
-            "category": "Cameras and Camcorders",
-            "brand": "ActionCam",
-            "model_number": "AC-4K",
-            "warranty": "1 year",
-            "rating": 4.4,
-            "features": ["4K video", "Waterproof", "Image stabilization", "Wi-Fi"],
-            "description": "Record your adventures with this rugged and compact 4K action camera.",
-            "price": 299.99,
-        },
-        "FotoSnap Mirrorless Camera": {
-            "name": "FotoSnap Mirrorless Camera",
-            "category": "Cameras and Camcorders",
-            "brand": "FotoSnap",
-            "model_number": "FS-ML100",
-            "warranty": "1 year",
-            "rating": 4.6,
-            "features": ["20.1MP sensor", "4K video", "3-inch touchscreen", "Interchangeable lenses"],
-            "description": "A compact and lightweight mirrorless camera with advanced features.",
-            "price": 799.99,
-        },
-        "ZoomMaster Camcorder": {
-            "name": "ZoomMaster Camcorder",
-            "category": "Cameras and Camcorders",
-            "brand": "ZoomMaster",
-            "model_number": "ZM-CM50",
-            "warranty": "1 year",
-            "rating": 4.3,
-            "features": ["1080p video", "30x optical zoom", "3-inch LCD", "Image stabilization"],
-            "description": "Capture life's moments with this easy-to-use camcorder.",
-            "price": 249.99,
-        },
-        "FotoSnap Instant Camera": {
-            "name": "FotoSnap Instant Camera",
-            "category": "Cameras and Camcorders",
-            "brand": "FotoSnap",
-            "model_number": "FS-IC10",
-            "warranty": "1 year",
-            "rating": 4.1,
-            "features": ["Instant prints", "Built-in flash", "Selfie mirror", "Battery-powered"],
-            "description": "Create instant memories with this fun and portable instant camera.",
-            "price": 69.99,
-        },
-    }
-
-    with open(products_file, "w") as file:
-        json.dump(products, file, indent=4)
-    return products
+    return list(products.keys())
 
 
 def get_products_and_category():
@@ -778,27 +300,62 @@ def get_products_and_category():
         "Audio Equipment",
         "Cameras and Camcorders",
     ]
+
     try:
         products = get_products()
         if not isinstance(products, dict):
             raise ValueError("get_products() did not return a valid dictionary.")
 
         products_by_category = defaultdict(list)
+
         for product_name, product_info in products.items():
             category = product_info.get("category")
             if category:
                 products_by_category[category].append(product_name)
 
         for category in predefined_categories:
-            products_by_category.setdefault(category, [])
+            if category not in products_by_category:
+                products_by_category[category] = []
 
         return dict(products_by_category)
+
     except Exception as e:
         print(f"Error in get_products_and_category: {e}")
         return {category: [] for category in predefined_categories}
 
 
+get_products_and_categorys = get_products_and_category
+
+
+def find_category_and_product(user_input, products_and_category):
+    delimiter = "####"
+    system_message = f"""
+    You will be provided with customer service queries. \
+    The customer service query will be delimited with {delimiter} characters.
+    Output a python list of JSON objects, where each object has the following format:
+        "category": <one of Computers and Laptops, Smartphones and Accessories, Televisions and Home Theater Systems, \
+    Gaming Consoles and Accessories, Audio Equipment, Cameras and Camcorders>,
+    OR
+        "products": <a list of products that must be found in the allowed products below>
+
+    Where the categories and products must be found in the customer service query.
+    If a product is mentioned, it must be associated with the correct category in the allowed products list below.
+    If no products or categories are found, output an empty list.
+
+    The allowed products are provided in JSON format.
+    The keys of each item represent the category.
+    The values of each item are a list of products that are within that category.
+    Allowed products: {products_and_category}
+    """
+    messages = [
+        {"role": "system", "content": system_message},
+        {"role": "user", "content": f"{delimiter}{user_input}{delimiter}"},
+    ]
+    return get_completion_from_messages(messages)
+
+
 def find_category_and_product_only(user_input, products_and_category):
+    delimiter = "####"
     system_message = f"""
     You will be provided with customer service queries. \
     The query will be enclosed within {delimiter} characters.
@@ -827,14 +384,112 @@ def find_category_and_product_only(user_input, products_and_category):
     return get_completion_from_messages(messages)
 
 
+def get_products_from_query(user_msg):
+    products_and_category = get_products_and_category()
+    return find_category_and_product(user_msg, products_and_category)
+
+
+def get_product_by_name(name):
+    products = get_products()
+    return products.get(name, None)
+
+
+def get_products_by_category(category):
+    products = get_products()
+    return [product for product in products.values() if product.get("category") == category]
+
+
+def get_mentioned_product_info(data_list):
+    product_info_l = []
+    if not data_list:
+        return product_info_l
+
+    for data in data_list:
+        try:
+            if "products" in data:
+                for product_name in data["products"]:
+                    product = get_product_by_name(product_name)
+                    if product:
+                        product_info_l.append(product)
+                    else:
+                        print(f"Error: Product '{product_name}' not found")
+            elif "category" in data:
+                category_products = get_products_by_category(data["category"])
+                product_info_l.extend(category_products)
+            else:
+                print("Error: Invalid object format")
+        except Exception as e:
+            print(f"Error: {e}")
+
+    return product_info_l
+
+
 def read_string_to_list(input_string):
     if not input_string:
         return []
+
+    cleaned = input_string.strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.strip("`")
+        if cleaned.startswith("json"):
+            cleaned = cleaned[4:].strip()
+
     try:
-        cleaned = input_string.strip()
-        if cleaned.startswith("```"):
-            cleaned = cleaned.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
         return json.loads(cleaned)
     except json.JSONDecodeError:
-        print("Error: Invalid JSON string")
-        return []
+        try:
+            return json.loads(cleaned.replace("'", '"'))
+        except json.JSONDecodeError:
+            print("Error: Invalid JSON string")
+            return []
+
+
+read_string_to_lists = read_string_to_list
+
+
+def generate_output_string(data_list):
+    output_string = ""
+    if not data_list:
+        return output_string
+
+    for data in data_list:
+        try:
+            if "products" in data:
+                for product_name in data["products"]:
+                    product = get_product_by_name(product_name)
+                    if product:
+                        output_string += json.dumps(product, indent=4) + "\n"
+                    else:
+                        print(f"Error: Product '{product_name}' not found")
+            elif "category" in data:
+                category_products = get_products_by_category(data["category"])
+                for product in category_products:
+                    output_string += json.dumps(product, indent=4) + "\n"
+            else:
+                print("Error: Invalid object format")
+        except Exception as e:
+            print(f"Error: {e}")
+
+    return output_string
+
+
+def answer_user_msg(user_msg, product_info):
+    system_message = """
+    You are a customer service assistant for a large electronic store. \
+    Respond in a friendly and helpful tone, with concise answers. \
+    Make sure to ask the user relevant follow up questions.
+    """
+    delimiter = "####"
+    messages = [
+        {"role": "system", "content": system_message},
+        {"role": "user", "content": f"{delimiter}{user_msg}{delimiter}"},
+        {"role": "assistant", "content": f"Relevant product information:\n{product_info}"},
+    ]
+    return get_completion_from_messages(messages)
+
+
+def create_products():
+    products = get_products() if os.path.exists(products_file) else {}
+    with open(products_file, "w", encoding="utf-8") as file:
+        json.dump(products, file, indent=4)
+    return products
